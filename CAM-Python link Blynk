@@ -1,0 +1,160 @@
+import cv2
+import serial
+import time
+from collections import deque
+from ultralytics import YOLO
+import threading
+import torch
+import ultralytics
+import sys
+
+# ---------------- Settings ----------------
+SERIAL_PORT = "COM36"
+BAUDRATE = 115200
+ROTATE_THRESHOLD = 50        # px -> ส่ง LEFT/RIGHT
+CENTER_THRESHOLD = 20        # px -> ถือว่า "ตรง" เพื่อเริ่มยิง
+CENTER_COUNT_TO_START = 3    # เฟรมติดกันก่อนเริ่มยิง
+MISS_FRAMES_TO_STOP = 5      # ถ้าเป้าหาย N เฟรม -> FIRE_STOP
+SMOOTH_WINDOW = 5            # smoothing window for cx
+MIN_FIRE_INTERVAL = 0.1      # s ระหว่างการส่ง FIRE_START
+
+# ---------------- Globals ----------------
+MODE = False
+cap = None
+last_fire_time = 0
+center_count = 0
+miss_count = 0
+cx_history = deque(maxlen=SMOOTH_WINDOW)
+tracked_id = None  # ID ของเป้าที่ lock อยู่ตอนนี้
+
+# ---------------- Serial ----------------
+esp32 = serial.Serial(SERIAL_PORT, BAUDRATE, timeout=1)
+time.sleep(2)
+
+# ---------------- YOLO ----------------
+model = YOLO("yolov8n.pt")
+print(f"Python executable: {sys.executable}")
+print(f"PyTorch version: {torch.__version__}")
+print(f"CUDA available: {torch.cuda.is_available()}")
+print(f"Ultralytics version: {ultralytics.__version__}")
+print("✅ YOLO setup successful!")
+
+# ---------------- Functions ----------------
+def send_serial(cmd):
+    esp32.write((cmd + "\n").encode())
+    print("Sent:", cmd)
+
+def fire_servo_nonblocking():
+    def _fire():
+        send_serial("FIRE_START")
+        time.sleep(0.2)
+        send_serial("FIRE_STOP")
+    threading.Thread(target=_fire, daemon=True).start()
+
+def handle_esp32_serial():
+    global MODE, cap, center_count, miss_count, cx_history, tracked_id
+    while esp32.in_waiting > 0:
+        line = esp32.readline().decode("utf-8", errors="ignore").strip()
+        if line == "MANUAL":
+            if MODE:
+                MODE = False
+                print("MANUAL MODE OPERATION")
+                if cap is not None:
+                    cap.release()
+                    cap = None
+                cv2.destroyAllWindows()
+                center_count = 0
+                miss_count = 0
+                cx_history.clear()
+                tracked_id = None
+        elif line == "AUTO":
+            if not MODE:
+                MODE = True
+                cap = cv2.VideoCapture(1)
+                print("AUTO MODE OPERATION")
+                center_count = 0
+                miss_count = 0
+                cx_history.clear()
+                tracked_id = None
+
+# ---------------- Main Loop ----------------
+while True:
+    handle_esp32_serial()
+
+    if MODE and cap is not None:
+        ret, frame = cap.read()
+        if not ret:
+            continue
+
+        # YOLOv8 tracking
+        results = model.track(frame, classes=[0], persist=True)  # คน
+        annotated_frame = results[0].plot()
+        cv2.imshow('GUN_CAM_1', annotated_frame)
+
+        target_box = None
+        if results[0].boxes.id is not None:
+            boxes = results[0].boxes.xyxy.cpu().numpy()
+            ids = results[0].boxes.id.cpu().numpy().astype(int)
+
+            if tracked_id is None:
+                max_area, target_id = -1, None
+                for (x1, y1, x2, y2), tid in zip(boxes, ids):
+                    area = (x2 - x1) * (y2 - y1)
+                    if area > max_area:
+                        max_area = area
+                        target_id = tid
+                tracked_id = target_id
+
+            for (x1, y1, x2, y2), tid in zip(boxes, ids):
+                if tid == tracked_id:
+                    target_box = (int(x1), int(y1), int(x2), int(y2))
+                    break
+
+        # ---- Tracking logic ----
+        if target_box is not None:
+            x1, y1, x2, y2 = target_box
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            cx_history.append(cx)
+            avg_cx = int(sum(cx_history)/len(cx_history))
+
+            # ส่งค่า CX,CY ไป ESP32 -> ใช้แสดงบน Blynk LCD และคุมมอเตอร์
+            send_serial(f"CX:{avg_cx},CY:{cy}")
+
+            # หมุนกล้อง
+            if avg_cx < frame.shape[1]//2 - ROTATE_THRESHOLD:
+                send_serial("LEFT")
+            elif avg_cx > frame.shape[1]//2 + ROTATE_THRESHOLD:
+                send_serial("RIGHT")
+
+            # Check center
+            if abs(avg_cx - frame.shape[1]//2) <= CENTER_THRESHOLD:
+                center_count += 1
+            else:
+                center_count = 0
+
+            miss_count = 0
+        else:
+            miss_count += 1
+            center_count = 0
+            cx_history.clear()
+            if miss_count >= MISS_FRAMES_TO_STOP:
+                tracked_id = None
+
+        # Fire control
+        current_time = time.time()
+        if center_count >= CENTER_COUNT_TO_START and miss_count < MISS_FRAMES_TO_STOP:
+            if current_time - last_fire_time >= MIN_FIRE_INTERVAL:
+                fire_servo_nonblocking()
+                last_fire_time = current_time
+        else:
+            send_serial("FIRE_STOP")
+
+        # Quit
+        if cv2.waitKey(1) & 0xFF == ord('q'):
+            MODE = False
+            if cap:
+                cap.release()
+                cap = None
+            cv2.destroyAllWindows()
+            print("AUTO MODE CLOSED")
