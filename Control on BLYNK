@@ -1,0 +1,266 @@
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <PID_v1.h>
+#include <ESP32Servo.h>
+int LED1 = 2;
+int LED2 = 4;
+int LED4 = 18;
+int Sound1 = 5;
+WidgetLCD lcd(V4);
+WidgetLED personLED(V6);
+WidgetLED modeLED(V5);
+
+// ---------------- WiFi / Blynk ----------------
+char auth[] = "Lnt1wAXh6cfRFVNjnY-slgvT_kWFTS6X";
+char ssid[] = "iPhoneA";
+char pass[] = "tawai222547";
+
+// ---------------- PID ----------------
+double Setpoint, Input, Output;
+double Kp = 2, Ki = 0.000000005, Kd = 0.0;
+PID myPID(&Input, &Output, &Setpoint, Kp, Ki, Kd, DIRECT);
+
+// ---------------- Encoder ----------------
+const int pinA = 27;
+const int pinB = 26;
+volatile long encoderCount = 0;
+int lastA = 0;
+const long CPR = 600;
+float degrees = 0;
+
+// ---------------- Motor pins ----------------
+const int F1 = 12;
+const int R1 = 13;
+
+// ---------------- Servo MG995 setup ----------------
+Servo triggerServo;
+const int SERVO_PIN = 21;
+
+// USER SETTINGS:
+const int SERVO_FIRE   = 110;     // มุมเมื่อยิง
+const int SERVO_RETURN = 45;      // มุมเมื่อคืนกลับ
+const unsigned long MOVE_DURATION = 500; // ms ให้ servo มีเวลาไปถึงตำแหน่ง
+
+// internal state
+bool servoMoving = false;
+unsigned long servoMoveStart = 0;
+int servoTargetPos = 0; // เริ่มต้นถือเป็น 0
+
+// ---------------- Mode ----------------
+int ANGLE = 0;  // Target angle for motor
+int MODE = 0;   // 0 = Manual, 1 = Auto
+
+BlynkTimer timer;
+
+// ---------------- Timeout for detection ----------------
+unsigned long lastPersonTime = 0;   
+const unsigned long PERSON_TIMEOUT = 2000; // 2 วินาทีถ้าไม่เจอคน
+
+// ---------------- Encoder interrupt ----------------
+void IRAM_ATTR handleEncoder() {
+  int A = digitalRead(pinA);
+  int B = digitalRead(pinB);
+  if (A != lastA) {
+    if (A == B) encoderCount++;
+    else encoderCount--;
+    lastA = A;
+  }
+}
+
+// ---------------- Send encoder ----------------
+void sendEncoderData() {
+  noInterrupts();
+  long count = encoderCount;
+  interrupts();
+  degrees = (count * 360.0) / CPR;
+  Blynk.virtualWrite(V2, degrees);
+}
+
+// ---------------- Servo movement helper ----------------
+int clampServoDeg(int deg) {
+  if (deg < 0) return 0;
+  if (deg > 180) return 180;
+  return deg;
+}
+
+void startServoMove(int targetDeg) {
+  targetDeg = clampServoDeg(targetDeg);
+  if (servoMoving && servoTargetPos == targetDeg) return;
+
+  servoTargetPos = targetDeg;
+  triggerServo.attach(SERVO_PIN);
+  triggerServo.write(servoTargetPos);
+  servoMoveStart = millis();
+  servoMoving = true;
+}
+
+void updateServo() {
+  if (!servoMoving) return;
+  if (millis() - servoMoveStart >= MOVE_DURATION) {
+    triggerServo.write(servoTargetPos);
+    servoMoving = false;
+  }
+}
+
+// Fire/Return positions
+int servoFirePos()   { return clampServoDeg(SERVO_FIRE); }
+int servoReturnPos() { return clampServoDeg(SERVO_RETURN); }
+
+// ---------------- Serial commands from Python ----------------
+void handleSerialCommands() {
+  while (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+
+    if (cmd.startsWith("CX:")) {
+      int commaIndex = cmd.indexOf(',');
+      int cx = cmd.substring(3, commaIndex).toInt();
+      int cy = cmd.substring(commaIndex + 4).toInt();
+
+      if (Blynk.connected()) {
+        String msg = "Person detected! CX=" + String(cx) + " CY=" + String(cy);
+        lcd.clear();
+        lcd.print(1,1, msg);
+        digitalWrite(Sound1,LOW);
+        personLED.setColor("#00FF00"); // LED เขียว = เจอคน
+        personLED.on();
+      }
+
+      lastPersonTime = millis();   
+
+      int angleRange = 75;
+      int newAngle = map(cx, 0, 320, -angleRange, angleRange); 
+      ANGLE = constrain(newAngle, -angleRange, angleRange);
+
+    } else if (cmd.equalsIgnoreCase("LEFT")) {
+      ANGLE -= 5;
+      if (ANGLE < -75) ANGLE = -75;
+    } else if (cmd.equalsIgnoreCase("RIGHT")) {
+      ANGLE += 5;
+      if (ANGLE > 75) ANGLE = 75;
+    } else if (cmd.equalsIgnoreCase("FIRE_START")) {
+      if (MODE == 1) startServoMove(servoFirePos());
+    } else if (cmd.equalsIgnoreCase("FIRE_STOP")) {
+      if (MODE == 1) startServoMove(servoReturnPos());
+    }
+  }
+}
+
+// ---------------- Check if no person detected ----------------
+void checkPersonTimeout() {
+  if (millis() - lastPersonTime > PERSON_TIMEOUT) {
+    lcd.clear();
+    lcd.print(3,1,"Area Clear");
+    digitalWrite(Sound1,HIGH);
+    personLED.off();
+  }
+}
+
+// ---------------- LED update function ----------------
+void updateModeLED() {
+  if (MODE == 1) { 
+    modeLED.setColor("#00FF00");  // เขียว (Auto)
+    modeLED.on();
+    digitalWrite(LED1,HIGH);
+    digitalWrite(LED2,LOW);
+  } else {
+    modeLED.setColor("#FF0000");  // แดง (Manual)
+    modeLED.on();
+    digitalWrite(LED2,HIGH);
+    digitalWrite(LED1,LOW);
+  }
+}
+
+// ---------------- Setup ----------------
+void setup() {
+  Serial.begin(115200);
+  Blynk.begin(auth, ssid, pass, IPAddress(134,122,29,169), 8080);
+
+  pinMode(pinA, INPUT_PULLUP);
+  pinMode(pinB, INPUT_PULLUP);
+  pinMode(LED1,OUTPUT);
+  pinMode(LED2,OUTPUT);
+  pinMode(Sound1,OUTPUT);
+  pinMode(LED4,OUTPUT);
+  lastA = digitalRead(pinA);
+
+  pinMode(F1, OUTPUT);
+  pinMode(R1, OUTPUT);
+
+  servoTargetPos = SERVO_RETURN;   // เริ่มต้นที่ตำแหน่ง Return
+  triggerServo.attach(SERVO_PIN);
+  triggerServo.write(servoTargetPos);
+
+  Setpoint = ANGLE;
+  Input = degrees;
+  myPID.SetMode(AUTOMATIC);
+  myPID.SetOutputLimits(-255, 255);
+
+  attachInterrupt(digitalPinToInterrupt(pinA), handleEncoder, CHANGE);
+  timer.setInterval(50L, sendEncoderData);
+
+  updateModeLED();  // ✅ อัพเดท LED ตอนเริ่มต้น
+}
+
+// ---------------- Loop ----------------
+void loop() {
+  Blynk.run();
+  timer.run();
+  handleSerialCommands();
+  updateServo();
+  checkPersonTimeout();
+
+  Input = degrees;
+  Setpoint = ANGLE;
+  myPID.Compute();
+
+  if (degrees >= 75 && Output > 0) Output = 0;
+  if (degrees <= -75 && Output < 0) Output = 0;
+
+  if (Output > 0) {
+    analogWrite(F1, (int)Output);
+    analogWrite(R1, 0);
+  } else if (Output < 0) {
+    analogWrite(F1, 0);
+    analogWrite(R1, (int)(-Output));
+  } else {
+    analogWrite(F1, 0);
+    analogWrite(R1, 0);
+  }
+}
+
+// ---------------- Blynk handlers ----------------
+BLYNK_CONNECTED() { 
+  Blynk.syncAll(); 
+  Blynk.syncVirtual(V4);
+  updateModeLED();   // ✅ ซิงค์ LED ตอนต่อใหม่
+}
+
+BLYNK_WRITE(V1) {
+  if (MODE == 0) {
+    ANGLE = param.asInt();
+  }
+}
+
+BLYNK_WRITE(V0) {
+  int newMode = param.asInt();
+  if (newMode != MODE) {
+    MODE = newMode;
+    Serial.println(MODE == 0 ? "MANUAL" : "AUTO");
+    updateModeLED();   
+  }
+}
+
+BLYNK_WRITE(V3) {
+  int Fire = param.asInt();
+
+  if (MODE == 0) { // Manual mode
+    if (Fire == 1) {
+      startServoMove(servoFirePos()); // ยิง
+      digitalWrite(LED4, LOW);       // เปิด LED4
+    } else {
+      startServoMove(servoReturnPos()); // กลับ
+      digitalWrite(LED4, HIGH);         // ปิด LED4
+    }
+  }
+}
